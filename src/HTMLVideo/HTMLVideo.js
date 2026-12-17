@@ -7,7 +7,7 @@ var ERROR = require('../error');
 var getContentType = require('./getContentType');
 var HLS_CONFIG = require('./hlsConfig');
 
-var DEFAULT_MKV_PROXY_URL = 'https://YOUR-WORKER.workers.dev/?url=';
+var DEFAULT_MKV_PROXY_URL = 'https://cold-unit-1598.zdtrkw4c7c.workers.dev/?url=';
 var mkvEnginePromise = null;
 
 function isMkvSupported() {
