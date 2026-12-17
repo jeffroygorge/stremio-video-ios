@@ -7,6 +7,41 @@ var ERROR = require('../error');
 var getContentType = require('./getContentType');
 var HLS_CONFIG = require('./hlsConfig');
 
+var DEFAULT_MKV_PROXY_URL = 'https://YOUR-WORKER.workers.dev/?url=';
+var mkvEnginePromise = null;
+
+function isMkvSupported() {
+    return typeof window !== 'undefined' && Boolean(window.ManagedMediaSource || window.MediaSource);
+}
+
+function getMkvProxyUrl() {
+    try {
+        var custom = window.localStorage && window.localStorage.getItem('mkv_cors_proxy');
+        if (typeof custom === 'string') return custom;
+    } catch (e) {}
+    return DEFAULT_MKV_PROXY_URL;
+}
+
+function loadMkvEngine() {
+    if (!mkvEnginePromise) {
+        var engineUrl = new URL('./mkv-engine/mkv-engine.js', window.location.href).href;
+        mkvEnginePromise = import(/* webpackIgnore: true */ engineUrl);
+    }
+    return mkvEnginePromise;
+}
+
+function shouldUseMkvEngine(streamUrl, contentType) {
+    if (!isMkvSupported()) return false;
+    var ct = String(contentType || '').toLowerCase();
+    if (ct.indexOf('matroska') !== -1 || ct.indexOf('mkv') !== -1) return true;
+    if (/\.mkv(\?|$|#)/i.test(String(streamUrl || ''))) return true;
+    if (ct && ct !== 'application/vnd.apple.mpegurl') {
+        var probe = document.createElement('video');
+        if (!probe.canPlayType(ct)) return true;
+    }
+    return false;
+}
+
 function HTMLVideo(options) {
     options = options || {};
 
@@ -132,6 +167,10 @@ function HTMLVideo(options) {
     videoElement.addEventListener('fullscreenchange', onFullscreenChanged);
 
     var hls = null;
+    var mkvPlayer = null;
+    var mkvAbortCtrl = null;
+    var mkvAttempted = false;
+    var mkvStartTimeSec = 0;
     var liveDetails = null;
     var events = new EventEmitter();
     var destroyed = false;
@@ -204,8 +243,6 @@ function HTMLVideo(options) {
                     return null;
                 }
 
-                // All values use milliseconds. The end is a safe live playback target,
-                // rather than the changing media duration or the last segment's end.
                 var targetDuration = liveDetails ? liveDetails.targetduration : 3;
                 var range = videoElement.seekable.length - 1;
                 var start = range >= 0 ? videoElement.seekable.start(range) : null;
@@ -338,6 +375,18 @@ function HTMLVideo(options) {
                 return Math.round(subtitlesOpacity * 100);
             }
             case 'audioTracks': {
+                if (mkvPlayer !== null && typeof mkvPlayer.getAudioTracks === 'function') {
+                    return mkvPlayer.getAudioTracks().map(function(track) {
+                        return Object.freeze({
+                            id: 'MKV_' + String(track.index),
+                            lang: track.lang || 'und',
+                            label: track.label || String(track.index),
+                            origin: 'EMBEDDED',
+                            embedded: true
+                        });
+                    });
+                }
+
                 if (hls === null || !Array.isArray(hls.allAudioTracks)) {
                     return [];
                 }
@@ -366,6 +415,11 @@ function HTMLVideo(options) {
                     });
             }
             case 'selectedAudioTrackId': {
+                if (mkvPlayer !== null && typeof mkvPlayer.getAudioTracks === 'function') {
+                    var activeMkvTrack = mkvPlayer.getAudioTracks().find(function(t) { return t.active; });
+                    return activeMkvTrack ? 'MKV_' + String(activeMkvTrack.index) : null;
+                }
+
                 if (hls === null || hls.audioTrack === -1) {
                     return null;
                 }
@@ -438,8 +492,65 @@ function HTMLVideo(options) {
             });
         });
     }
+    function startMkvPlayer(targetStream, startSec) {
+        mkvAttempted = true;
+        if (mkvAbortCtrl) {
+            try { mkvAbortCtrl.abort(); } catch (e) {}
+        }
+        mkvAbortCtrl = new AbortController();
+        var activeAbort = mkvAbortCtrl;
+
+        loadMkvEngine()
+            .then(function(mod) {
+                if (destroyed || stream !== targetStream || activeAbort.signal.aborted) {
+                    return null;
+                }
+                return mod.createMkvPlayer(videoElement, {
+                    url: targetStream.url,
+                    proxyUrl: getMkvProxyUrl(),
+                    startAt: startSec || 0,
+                    preferredLang: 'eng',
+                    signal: activeAbort.signal,
+                    onError: function(err) {
+                        if (destroyed || stream !== targetStream || activeAbort.signal.aborted) return;
+                        onError(Object.assign({}, ERROR.HTML_VIDEO.MEDIA_ERR_DECODE, {
+                            critical: true,
+                            error: err
+                        }));
+                    }
+                });
+            })
+            .then(function(player) {
+                if (!player) return;
+                if (destroyed || stream !== targetStream || activeAbort.signal.aborted) {
+                    player.destroy().catch(function() {});
+                    return;
+                }
+                mkvPlayer = player;
+                onPropChanged('audioTracks');
+                onPropChanged('selectedAudioTrackId');
+                if (videoElement.autoplay && videoElement.paused) {
+                    var p = videoElement.play();
+                    if (p && typeof p.catch === 'function') p.catch(function() {});
+                }
+            })
+            .catch(function(err) {
+                if (destroyed || stream !== targetStream || activeAbort.signal.aborted || (err && err.name === 'AbortError')) {
+                    return;
+                }
+                onError(Object.assign({}, ERROR.HTML_VIDEO.MEDIA_ERR_SRC_NOT_SUPPORTED, {
+                    critical: true,
+                    error: err
+                }));
+            });
+    }
     function onVideoError() {
-        if (destroyed) {
+        if (destroyed || !videoElement.error) {
+            return;
+        }
+
+        if (videoElement.error.code === 4 && stream && typeof stream.url === 'string' && !mkvAttempted && isMkvSupported()) {
+            startMkvPlayer(stream, mkvStartTimeSec);
             return;
         }
 
@@ -617,6 +728,23 @@ function HTMLVideo(options) {
                 break;
             }
             case 'selectedAudioTrackId': {
+                if (mkvPlayer !== null && typeof propValue === 'string' && propValue.indexOf('MKV_') === 0) {
+                    var mkvIdx = parseInt(propValue.slice(4), 10);
+                    var targetMkvTrack = getProp('audioTracks').find(function(track) {
+                        return track.id === propValue;
+                    });
+                    if (!isNaN(mkvIdx) && typeof mkvPlayer.switchAudioTrack === 'function') {
+                        mkvPlayer.switchAudioTrack(mkvIdx).then(function(ok) {
+                            if (!ok || destroyed) return;
+                            onPropChanged('selectedAudioTrackId');
+                            if (targetMkvTrack) {
+                                events.emit('audioTrackLoaded', targetMkvTrack);
+                            }
+                        });
+                    }
+                    break;
+                }
+
                 if (hls !== null) {
                     var selectedAudioTrack = getProp('audioTracks')
                         .find(function(track) {
@@ -706,10 +834,12 @@ function HTMLVideo(options) {
                 command('unload');
                 if (commandArgs && commandArgs.stream && typeof commandArgs.stream.url === 'string') {
                     stream = commandArgs.stream;
+                    mkvAttempted = false;
+                    mkvStartTimeSec = commandArgs.time !== null && isFinite(commandArgs.time) ? parseInt(commandArgs.time, 10) / 1000 : 0;
                     onPropChanged('stream');
                     onPropChanged('loaded');
                     videoElement.autoplay = typeof commandArgs.autoplay === 'boolean' ? commandArgs.autoplay : true;
-                    videoElement.currentTime = commandArgs.time !== null && isFinite(commandArgs.time) ? parseInt(commandArgs.time, 10) / 1000 : 0;
+                    videoElement.currentTime = mkvStartTimeSec;
                     onPropChanged('paused');
                     onPropChanged('time');
                     onPropChanged('duration');
@@ -722,71 +852,77 @@ function HTMLVideo(options) {
                     onPropChanged('fullscreen');
                     onPropChanged('pictureInPicturePossible');
                     onPropChanged('pictureInPictureActive');
-                    getContentType(stream)
-                        .then(function(contentType) {
-                            if (stream !== commandArgs.stream) {
-                                return;
-                            }
+                    if (shouldUseMkvEngine(stream.url, '')) {
+                        startMkvPlayer(stream, mkvStartTimeSec);
+                    } else {
+                        getContentType(stream)
+                            .then(function(contentType) {
+                                if (stream !== commandArgs.stream) {
+                                    return;
+                                }
 
-                            if (contentType === 'application/vnd.apple.mpegurl' && Hls.isSupported()) {
-                                hls = new Hls(HLS_CONFIG);
-                                var activeHls = hls;
-                                hls.on(Hls.Events.LEVEL_UPDATED, function(_event, data) {
-                                    if (hls !== activeHls) return;
-                                    liveDetails = data.details;
-                                    onPropChanged('live');
-                                });
-                                hls.on(Hls.Events.ERROR, function(_event, data) {
-                                    if (!data.fatal) {
-                                        return;
-                                    }
+                                if (contentType === 'application/vnd.apple.mpegurl' && Hls.isSupported()) {
+                                    hls = new Hls(HLS_CONFIG);
+                                    var activeHls = hls;
+                                    hls.on(Hls.Events.LEVEL_UPDATED, function(_event, data) {
+                                        if (hls !== activeHls) return;
+                                        liveDetails = data.details;
+                                        onPropChanged('live');
+                                    });
+                                    hls.on(Hls.Events.ERROR, function(_event, data) {
+                                        if (!data.fatal) {
+                                            return;
+                                        }
 
-                                    var error = ERROR.UNKNOWN_ERROR;
-                                    if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-                                        error = ERROR.HTML_VIDEO.MEDIA_ERR_NETWORK;
-                                    } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-                                        error = ERROR.HTML_VIDEO.MEDIA_ERR_DECODE;
-                                    }
-                                    onError(Object.assign({}, error, {
-                                        critical: true,
-                                        error: data
-                                    }));
-                                });
-                                hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, function() {
-                                    onPropChanged('audioTracks');
-                                    onPropChanged('selectedAudioTrackId');
-                                });
-                                hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, function() {
-                                    onPropChanged('audioTracks');
-                                    onPropChanged('selectedAudioTrackId');
-                                });
-                                hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, function() {
-                                    onPropChanged('subtitlesTracks');
-                                    onPropChanged('selectedSubtitlesTrackId');
-                                });
-                                hls.on(Hls.Events.SUBTITLE_TRACKS_CLEARED, function() {
-                                    onPropChanged('subtitlesTracks');
-                                    onPropChanged('selectedSubtitlesTrackId');
-                                });
-                                hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, function() {
-                                    onPropChanged('selectedSubtitlesTrackId');
-                                });
-                                hls.on(Hls.Events.MANIFEST_LOADING, function() {
-                                    hls.subtitleTrack = -1;
-                                });
-                                hls.loadSource(stream.url);
-                                hls.attachMedia(videoElement);
-                            } else {
+                                        var error = ERROR.UNKNOWN_ERROR;
+                                        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                                            error = ERROR.HTML_VIDEO.MEDIA_ERR_NETWORK;
+                                        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                                            error = ERROR.HTML_VIDEO.MEDIA_ERR_DECODE;
+                                        }
+                                        onError(Object.assign({}, error, {
+                                            critical: true,
+                                            error: data
+                                        }));
+                                    });
+                                    hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, function() {
+                                        onPropChanged('audioTracks');
+                                        onPropChanged('selectedAudioTrackId');
+                                    });
+                                    hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, function() {
+                                        onPropChanged('audioTracks');
+                                        onPropChanged('selectedAudioTrackId');
+                                    });
+                                    hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, function() {
+                                        onPropChanged('subtitlesTracks');
+                                        onPropChanged('selectedSubtitlesTrackId');
+                                    });
+                                    hls.on(Hls.Events.SUBTITLE_TRACKS_CLEARED, function() {
+                                        onPropChanged('subtitlesTracks');
+                                        onPropChanged('selectedSubtitlesTrackId');
+                                    });
+                                    hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, function() {
+                                        onPropChanged('selectedSubtitlesTrackId');
+                                    });
+                                    hls.on(Hls.Events.MANIFEST_LOADING, function() {
+                                        hls.subtitleTrack = -1;
+                                    });
+                                    hls.loadSource(stream.url);
+                                    hls.attachMedia(videoElement);
+                                } else if (shouldUseMkvEngine(stream.url, contentType)) {
+                                    startMkvPlayer(stream, mkvStartTimeSec);
+                                } else {
+                                    videoElement.src = stream.url;
+                                }
+                            })
+                            .catch(function() {
+                                if (stream !== commandArgs.stream) {
+                                    return;
+                                }
+
                                 videoElement.src = stream.url;
-                            }
-                        })
-                        .catch(function() {
-                            if (stream !== commandArgs.stream) {
-                                return;
-                            }
-
-                            videoElement.src = stream.url;
-                        });
+                            });
+                    }
                 } else {
                     onError(Object.assign({}, ERROR.UNSUPPORTED_STREAM, {
                         critical: true,
@@ -799,6 +935,17 @@ function HTMLVideo(options) {
                 setProp('pictureInPictureActive', false);
                 stream = null;
                 liveDetails = null;
+                mkvAttempted = false;
+                mkvStartTimeSec = 0;
+                if (mkvAbortCtrl !== null) {
+                    try { mkvAbortCtrl.abort(); } catch (e) {}
+                    mkvAbortCtrl = null;
+                }
+                if (mkvPlayer !== null) {
+                    var activeMkv = mkvPlayer;
+                    mkvPlayer = null;
+                    try { activeMkv.destroy().catch(function() {}); } catch (e) {}
+                }
                 Array.from(videoElement.textTracks).forEach(function(track) {
                     track.oncuechange = null;
                 });
@@ -908,7 +1055,15 @@ function HTMLVideo(options) {
 }
 
 HTMLVideo.canPlayStream = function(stream) {
-    if (!stream || (stream.behaviorHints && stream.behaviorHints.notWebReady)) {
+    if (!stream) {
+        return Promise.resolve(false);
+    }
+
+    if (typeof stream.url === 'string' && isMkvSupported()) {
+        return Promise.resolve(true);
+    }
+
+    if (stream.behaviorHints && stream.behaviorHints.notWebReady) {
         return Promise.resolve(false);
     }
 
